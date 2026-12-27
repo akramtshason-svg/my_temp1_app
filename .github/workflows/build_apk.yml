@@ -26,6 +26,34 @@ jobs:
           rm -rf android
           flutter create --platforms=android --project-name my_temp1_app --org com.example.my_temp1_app .
 
+      - name: Bump Kotlin version for plugins
+        run: |
+          python3 -c '
+          import glob, re
+          kotlin_ver = "2.0.21"
+          paths = glob.glob("android/**/settings.gradle*", recursive=True) + glob.glob("android/**/build.gradle*", recursive=True)
+          for path in paths:
+              txt = open(path, encoding="utf-8").read()
+              new_txt = txt
+              new_txt = re.sub(
+                  r"(id\s+[\"'\'']org\.jetbrains\.kotlin\.android[\"'\'']\s+version\s+[\"'\''])[^\"'\'']+([\"'\''])",
+                  r"\g<1>" + kotlin_ver + r"\g<2>",
+                  new_txt,
+              )
+              new_txt = re.sub(
+                  r"(ext\.kotlin_version\s*=\s*[\"'\''])[^\"'\'']+([\"'\''])",
+                  r"\g<1>" + kotlin_ver + r"\g<2>",
+                  new_txt,
+              )
+              new_txt = re.sub(
+                  r"(org\.jetbrains\.kotlin:kotlin-gradle-plugin:)[^\s\"'\'']+",
+                  r"\g<1>" + kotlin_ver,
+                  new_txt,
+              )
+              if new_txt != txt:
+                  open(path, "w", encoding="utf-8").write(new_txt)
+          '
+
       - name: Write AndroidManifest.xml with network permissions
         run: |
           cat << 'EOF' > android/app/src/main/AndroidManifest.xml
