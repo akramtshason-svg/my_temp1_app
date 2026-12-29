@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'dtc_iraqi_descriptions.dart';
 import 'obd_tcp_client.dart';
 
 void main() {
@@ -32,19 +33,25 @@ class ObdHomePage extends StatefulWidget {
 class _ObdHomePageState extends State<ObdHomePage> {
   static const String _prefIpKey = 'last_obd_ip';
   static const String _prefPortKey = 'last_obd_port';
+  static const String _prefHistoryKey = 'obd_ip_history';
 
   final ObdTcpClient _client = ObdTcpClient();
   Timer? _pollTimer;
 
-  bool _demoMode = false;
   bool _connected = false;
   bool _scanning = false;
   bool _pollingBusy = false;
 
   String _host = '192.168.0.113';
   int _port = 35000;
+  List<String> _savedEndpoints = <String>[
+    '192.168.0.113:35000',
+    '192.168.0.10:35000',
+  ];
+
   int _speedKmh = 0;
   int _coolantC = 0;
+  int _rpm = 0;
   String? _errorText;
   List<String> _dtcs = <String>[];
 
@@ -56,10 +63,14 @@ class _ObdHomePageState extends State<ObdHomePage> {
 
   Future<void> _loadSavedEndpoint() async {
     final prefs = await SharedPreferences.getInstance();
+    final history = prefs.getStringList(_prefHistoryKey);
     if (!mounted) return;
     setState(() {
       _host = prefs.getString(_prefIpKey) ?? '192.168.0.113';
       _port = prefs.getInt(_prefPortKey) ?? 35000;
+      if (history != null && history.isNotEmpty) {
+        _savedEndpoints = history;
+      }
     });
   }
 
@@ -67,6 +78,26 @@ class _ObdHomePageState extends State<ObdHomePage> {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_prefIpKey, host);
     await prefs.setInt(_prefPortKey, port);
+
+    final entry = '$host:$port';
+    final updated = <String>[
+      entry,
+      ..._savedEndpoints.where((e) => e != entry),
+    ].take(6).toList();
+
+    await prefs.setStringList(_prefHistoryKey, updated);
+    if (!mounted) return;
+    setState(() => _savedEndpoints = updated);
+  }
+
+  bool _isValidIpv4(String ip) {
+    final parts = ip.split('.');
+    if (parts.length != 4) return false;
+    for (final p in parts) {
+      final n = int.tryParse(p);
+      if (n == null || n < 0 || n > 255) return false;
+    }
+    return true;
   }
 
   void _stopPolling() {
@@ -77,17 +108,22 @@ class _ObdHomePageState extends State<ObdHomePage> {
   void _startPolling() {
     _stopPolling();
     _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
-      if (!_connected || _demoMode || _scanning || _pollingBusy) return;
+      if (!_connected || _scanning || _pollingBusy) return;
       _pollingBusy = true;
       try {
         final speedReply = await _client.sendCommand('010D');
         final tempReply = await _client.sendCommand('0105');
+        final rpmReply = await _client.sendCommand('010C');
+
         final speed = _parseSpeed(speedReply);
         final temp = _parseTemp(tempReply);
+        final rpm = _parseRpm(rpmReply);
+
         if (!mounted) return;
         setState(() {
           if (speed != null) _speedKmh = speed;
           if (temp != null) _coolantC = temp;
+          if (rpm != null) _rpm = rpm;
           _errorText = null;
         });
       } catch (e) {
@@ -118,12 +154,30 @@ class _ObdHomePageState extends State<ObdHomePage> {
     return null;
   }
 
+  int? _parseRpm(String raw) {
+    final parts = raw.toUpperCase().split(RegExp(r'[^0-9A-F]+'));
+    final idx = parts.indexOf('0C');
+    if (idx != -1 && idx + 2 < parts.length) {
+      final a = int.tryParse(parts[idx + 1], radix: 16);
+      final b = int.tryParse(parts[idx + 2], radix: 16);
+      if (a != null && b != null) {
+        return ((a * 256) + b) ~/ 4;
+      }
+    }
+    return null;
+  }
+
   Future<void> _connectWiFi(String host, int port) async {
     _stopPolling();
-    setState(() {
-      _demoMode = false;
-      _errorText = null;
-    });
+    if (!_isValidIpv4(host) || port < 1 || port > 65535) {
+      setState(() {
+        _connected = false;
+        _errorText = 'صيغة IP أو المنفذ غير صحيحة: $host:$port';
+      });
+      return;
+    }
+
+    setState(() => _errorText = null);
     try {
       await _client.connect(host, port);
       await _client.sendCommand('ATZ');
@@ -145,26 +199,6 @@ class _ObdHomePageState extends State<ObdHomePage> {
     }
   }
 
-  Future<void> _toggleDemo(bool value) async {
-    _stopPolling();
-    if (value) {
-      await _client.disconnect();
-      setState(() {
-        _demoMode = true;
-        _connected = true;
-        _errorText = null;
-        _speedKmh = 30;
-        _coolantC = 92;
-        _dtcs = <String>[];
-      });
-    } else {
-      setState(() {
-        _demoMode = false;
-        _connected = false;
-      });
-    }
-  }
-
   Future<void> _scanDtcs() async {
     if (!_connected || _scanning) return;
     setState(() {
@@ -172,12 +206,6 @@ class _ObdHomePageState extends State<ObdHomePage> {
       _errorText = null;
     });
     try {
-      if (_demoMode) {
-        await Future<void>.delayed(const Duration(milliseconds: 500));
-        if (!mounted) return;
-        setState(() => _dtcs = <String>['P0118', 'P0300']);
-        return;
-      }
       final reply = await _client.sendCommand('03');
       final codes = _parseDtcs(reply);
       if (!mounted) return;
@@ -221,9 +249,7 @@ class _ObdHomePageState extends State<ObdHomePage> {
       _errorText = null;
     });
     try {
-      if (!_demoMode) {
-        await _client.sendCommand('04');
-      }
+      await _client.sendCommand('04');
       if (!mounted) return;
       setState(() => _dtcs = <String>[]);
     } catch (e) {
@@ -242,22 +268,51 @@ class _ObdHomePageState extends State<ObdHomePage> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('إعدادات اتصال Wi-Fi'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: ipCtrl,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'IP (Termux)'),
-            ),
-            TextField(
-              controller: portCtrl,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'Port'),
-            ),
-          ],
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                controller: ipCtrl,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(labelText: 'IP (ELM327 / Termux)'),
+              ),
+              TextField(
+                controller: portCtrl,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(labelText: 'Port'),
+              ),
+              const SizedBox(height: 12),
+              const Text('العناوين المحفوظة:'),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: _savedEndpoints.map((item) {
+                  return ActionChip(
+                    label: Text(item),
+                    onPressed: () {
+                      final parts = item.split(':');
+                      if (parts.length == 2) {
+                        ipCtrl.text = parts[0];
+                        portCtrl.text = parts[1];
+                      }
+                    },
+                  );
+                }).toList(),
+              ),
+            ],
+          ),
         ),
         actions: [
+          TextButton(
+            onPressed: () {
+              ipCtrl.text = '192.168.0.113';
+              portCtrl.text = '35000';
+            },
+            child: const Text('افتراضي'),
+          ),
           TextButton(
             onPressed: () => Navigator.pop(ctx),
             child: const Text('إلغاء'),
@@ -288,9 +343,9 @@ class _ObdHomePageState extends State<ObdHomePage> {
 
   @override
   Widget build(BuildContext context) {
-    final statusLabel = _demoMode
-        ? 'متصل (تجريبي) — DEMO:35000'
-        : (_connected ? 'متصل عبر Wi-Fi — $_host:$_port' : 'غير متصل');
+    final statusLabel = _connected
+        ? 'متصل عبر Wi-Fi — $_host:$_port'
+        : 'غير متصل';
 
     return Directionality(
       textDirection: TextDirection.rtl,
@@ -301,13 +356,7 @@ class _ObdHomePageState extends State<ObdHomePage> {
             IconButton(
               onPressed: _openWifiDialog,
               icon: const Icon(Icons.wifi),
-              tooltip: 'إعدادات Wi-Fi',
-            ),
-            Row(
-              children: [
-                const Text('تجريبي'),
-                Switch(value: _demoMode, onChanged: _toggleDemo),
-              ],
+              tooltip: 'تغيير IP / Port',
             ),
           ],
         ),
@@ -316,26 +365,32 @@ class _ObdHomePageState extends State<ObdHomePage> {
           child: Column(
             children: [
               ListTile(
+                contentPadding: EdgeInsets.zero,
                 leading: Icon(
                   Icons.circle,
                   size: 14,
                   color: _connected ? Colors.green : Colors.red,
                 ),
                 title: Text(statusLabel),
+                trailing: TextButton.icon(
+                  onPressed: _openWifiDialog,
+                  icon: const Icon(Icons.edit, size: 18),
+                  label: const Text('تغيير IP'),
+                ),
               ),
               Row(
                 children: [
                   Expanded(
                     child: Card(
                       child: Padding(
-                        padding: const EdgeInsets.all(16),
+                        padding: const EdgeInsets.all(14),
                         child: Column(
                           children: [
                             const Text('السرعة'),
                             const SizedBox(height: 6),
                             Text(
                               '$_speedKmh km/h',
-                              style: Theme.of(context).textTheme.headlineSmall,
+                              style: Theme.of(context).textTheme.titleLarge,
                             ),
                           ],
                         ),
@@ -346,14 +401,32 @@ class _ObdHomePageState extends State<ObdHomePage> {
                   Expanded(
                     child: Card(
                       child: Padding(
-                        padding: const EdgeInsets.all(16),
+                        padding: const EdgeInsets.all(14),
                         child: Column(
                           children: [
-                            const Text('حرارة المحرك'),
+                            const Text('RPM'),
+                            const SizedBox(height: 6),
+                            Text(
+                              '$_rpm',
+                              style: Theme.of(context).textTheme.titleLarge,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(14),
+                        child: Column(
+                          children: [
+                            const Text('الحرارة'),
                             const SizedBox(height: 6),
                             Text(
                               '$_coolantC °C',
-                              style: Theme.of(context).textTheme.headlineSmall,
+                              style: Theme.of(context).textTheme.titleLarge,
                             ),
                           ],
                         ),
@@ -374,12 +447,19 @@ class _ObdHomePageState extends State<ObdHomePage> {
                 child: Card(
                   child: _dtcs.isEmpty
                       ? const Center(child: Text('لا توجد أعطال معروضة'))
-                      : ListView.builder(
+                      : ListView.separated(
                           itemCount: _dtcs.length,
-                          itemBuilder: (_, i) => ListTile(
-                            leading: const Icon(Icons.warning_amber),
-                            title: Text(_dtcs[i]),
-                          ),
+                          separatorBuilder: (_, __) => const Divider(height: 1),
+                          itemBuilder: (_, i) {
+                            final code = _dtcs[i];
+                            return ListTile(
+                              leading: const Icon(Icons.warning_amber),
+                              title: Text(code),
+                              subtitle: Text(
+                                DtcIraqiDescriptions.describe(code),
+                              ),
+                            );
+                          },
                         ),
                 ),
               ),
